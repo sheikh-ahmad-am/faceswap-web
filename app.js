@@ -10,7 +10,7 @@ const ORT_VERSION = '1.20.1';
 const MODELS = {
   det: { el: 'm-det', url: 'models/det_10g.onnx', cacheKey: 'det_10g.onnx', label: 'Face detector', size: 16923827 },
   rec: { el: 'm-rec', url: 'https://huggingface.co/richarrrddd/w600k_r50_v1/resolve/main/w600k_r50.onnx', cacheKey: 'w600k_r50.onnx', label: 'Face reader', size: 174383860 },
-  swap: { el: 'm-swap', url: 'https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx', cacheKey: 'inswapper_128.onnx', label: 'Face swapper', size: 554253681 },
+  swap: { el: 'm-swap', url: 'https://huggingface.co/hacksider/deep-live-cam/resolve/main/inswapper_128_fp16.onnx', fallbackUrl: 'https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx', cacheKey: 'inswapper_128_fp16.onnx', fallbackCacheKey: 'inswapper_128.onnx', label: 'Face swapper', size: 277680638 },
 };
 const EMAP_URL = 'models/emap.bin';
 const MAX_TARGET_EDGE = 2048; // cap target photo so paste-back stays fast on phones
@@ -68,9 +68,24 @@ function withTimeout(promise, ms, label) {
 const CACHE_NAME = 'faceswap-models-v1';
 const LEGACY_IDB_DB = 'faceswap-cache'; // v1 stored the small detector here; cleared by "Clear cached models"
 
-// Fetch with progress; uses the Cache Storage cache when present.
-// Phases are reported through setPhase so the page always shows exactly
-// which model and which step it is on (never a bare "loading…").
+// Fetch with progress, streaming straight into Cache Storage.
+//
+// MEMORY (why this matters): the old code read the whole download into
+// JS chunks, built a Blob, then called blob.arrayBuffer() — so a 554 MB
+// model peaked at ~1.1 GB of live JS bytes (chunks + blob + arrayBuffer
+// copy) before the ONNX session's own WASM copy. On the user's phone
+// (vivo Y20G) that killed the renderer tab every time the download
+// crossed ~400 MB — twice, despite good internet (29 Dec 2026). The new
+// path never holds the file in JS memory: Cache Storage pulls the
+// download through a ReadableStream whose pull() reads one chunk from
+// the network only when the cache asks for it, so backpressure holds
+// the in-flight memory at ~one chunk. (A tee() version of this was
+// tried first and did NOT backpressure — the tee queued ~230 MB in the
+// JS heap on a fast network because Cache Storage consumes slower than
+// localhost delivers. Pull-based flow is what actually holds.)
+// The swapper is also the fp16 model now (265 MB, not 554 MB) — same
+// swap quality (Node test: mean pixel diff 1.33 vs fp32, visually
+// identical), half the download and half the session-creation peak.
 async function fetchModel(url, cacheKey, onProgress, setPhase) {
   const cache = await caches.open(CACHE_NAME);
   const hit = await cache.match(cacheKey);
@@ -80,6 +95,54 @@ async function fetchModel(url, cacheKey, onProgress, setPhase) {
     onProgress(ab.byteLength, ab.byteLength, true);
     return ab;
   }
+  setPhase('downloading…');
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} while downloading ${url}`);
+  const total = parseInt(resp.headers.get('content-length') || '0', 10) || null;
+  // Pull-based streaming into Cache Storage: the cache pulls one chunk
+  // at a time from this stream, and each pull() reads one chunk from
+  // the network only then. If the cache (disk) is slower than the
+  // network, the network stalls instead of queueing in JS memory.
+  const reader = resp.body.getReader();
+  let received = 0;
+  const stream = new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) { controller.close(); return; }
+      received += value.length;
+      onProgress(received, total, false);
+      controller.enqueue(value);
+    },
+    cancel() { reader.cancel().catch(() => {}); },
+  });
+  // The download finished; wait for the cache write to land. If the
+  // cache write failed, the bytes are gone (they were never held in
+  // memory) — fall back to a plain buffered download so this visit
+  // still works.
+  setPhase('saving to cache…');
+  const putPromise = cache.put(cacheKey, new Response(stream, { headers: resp.headers }));
+  try {
+    await withTimeout(putPromise, 300000, `saving ${cacheKey} to cache`);
+  } catch (e) {
+    try { reader.releaseLock(); } catch { /* already released */ }
+    showWarn(`Could not save ${cacheKey} to the on-device cache (${e.message}) — downloading it into memory for this visit instead; it will download again next visit too.`);
+    return fetchModelBuffered(url, cacheKey, onProgress, setPhase);
+  }
+  try { reader.releaseLock(); } catch { /* already released */ }
+  // Read the just-cached entry back for the session. (One ArrayBuffer,
+  // freed right after the session is created in loadOne.)
+  const saved = await cache.match(cacheKey);
+  if (!saved) throw new Error(`cache lost ${cacheKey} right after saving it`);
+  setPhase('reading from cache…');
+  return withTimeout(saved.arrayBuffer(), 120000, `reading cached ${cacheKey}`);
+}
+
+// Buffered fallback: only used when the streaming cache write fails (or
+// the stream cannot be tee'd). Holds the whole file in memory once —
+// the old behaviour — so it can still crash a low-memory phone; it
+// exists so a cache failure alone does not kill the visit.
+async function fetchModelBuffered(url, cacheKey, onProgress, setPhase) {
+  const cache = await caches.open(CACHE_NAME);
   setPhase('downloading…');
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} while downloading ${url}`);
@@ -94,8 +157,6 @@ async function fetchModel(url, cacheKey, onProgress, setPhase) {
     received += value.length;
     onProgress(received, total, false);
   }
-  // Blob references the chunks without copying them; Cache Storage streams
-  // the blob straight to disk (no structured clone, no second giant copy).
   const blob = new Blob(chunks);
   chunks.length = 0;
   setPhase('saving to cache…');
@@ -128,8 +189,10 @@ async function createSession(buf, label) {
 
 // Load ONE model end-to-end (download/cache → session), then drop the raw
 // bytes so peak memory stays at ~one model, not all three at once (~745 MB
-// of buffers + their chunk copies wedged the old parallel boot). Throws an
-// error prefixed with the exact step that failed.
+// of buffers + their chunk copies wedged the old parallel boot). If the
+// primary source fails, try the fallback URL (swapper only: fp32 inswapper
+// from the original mirror). Throws an error prefixed with the exact step
+// that failed.
 async function loadOne(id) {
   const M = MODELS[id];
   let step = `${M.label} — downloading`;
@@ -138,19 +201,31 @@ async function loadOne(id) {
     setModel(id, null, text);
     setStatus(step + '…');
   };
+  const progress = (got, total, cached) => {
+    setModel(id, total ? (100 * got) / total : null, cached ? 'cached ✓' : `${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}`, cached ? 'cached' : '');
+  };
   try {
-    const buf = await fetchModel(M.url, M.cacheKey, (got, total, cached) => {
-      setModel(id, total ? (100 * got) / total : null, cached ? 'cached ✓' : `${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}`, cached ? 'cached' : '');
-    }, setPhase);
+    let buf;
+    let fromFallback = false;
+    try {
+      buf = await fetchModel(M.url, M.cacheKey, progress, setPhase);
+    } catch (e) {
+      if (!M.fallbackUrl) throw e;
+      setPhase('first source failed — trying the backup…');
+      setStatus(`${M.label} — first source failed (${e.message || e}), trying the backup…`);
+      buf = await fetchModel(M.fallbackUrl, M.fallbackCacheKey || M.cacheKey, progress, setPhase);
+      fromFallback = true;
+    }
     step = `${M.label} — starting session`;
     setModel(id, 100, 'starting session…');
     setStatus(step + '…');
     const session = await createSession(buf, M.label);
-    // `buf` goes out of scope here: the session has its own copy of the
-    // weights, so the ~554 MB of raw bytes is freed before the next model.
+    // The session holds its own copy of the weights in WASM memory — drop
+    // the raw bytes now so the next model starts from a clean slate.
+    buf = null;
     setModel(id, 100, 'ready ✓', 'done');
     setStatus(`${M.label} ready ✓`);
-    return session;
+    return { session, fromFallback };
   } catch (e) {
     setModel(id, 100, 'failed: ' + (e.message || e), 'err');
     throw new Error(`${step}: ${e.message || e}`);
@@ -181,17 +256,30 @@ async function boot() {
     emap = new Float32Array(emapBuf);
     if (emap.length !== 512 * 512) throw new Error('emap.bin has the wrong size');
 
-    const det = await loadOne('det');
-    const rec = await loadOne('rec');
-    const swap = await loadOne('swap');
+    const det = (await loadOne('det')).session;
+    const rec = (await loadOne('rec')).session;
+    const swapRes = await loadOne('swap');
+    const swap = swapRes.session;
     sessions = { det, rec, swap };
+    // Earlier versions cached the 554 MB fp32 swapper under
+    // 'inswapper_128.onnx'. The fp16 model replaces it — delete the old
+    // entry now so the phone is not carrying both (~830 MB) in storage.
+    // BUT only when the fp16 primary actually loaded: if the fp32
+    // fallback was used, 'inswapper_128.onnx' holds the LIVE model, and
+    // deleting it would force a re-download on every visit.
+    if (!swapRes.fromFallback) {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.delete('inswapper_128.onnx');
+      } catch { /* best effort — a stale cache entry is harmless */ }
+    }
     $('models-hint').textContent = 'ready ✓';
     setStatus('Models ready — pick two photos and press Swap.');
     updateSwapButton();
   } catch (e) {
     console.error(e);
     $('models-hint').textContent = 'failed';
-    showError(`Could not load the AI models. ${e.message}. Check your connection (first visit needs Wi-Fi, ~745 MB) and reload the page. If it keeps failing, tap "Clear cached models" below and reload.`);
+    showError(`Could not load the AI models. ${e.message}. Check your connection (first visit needs Wi-Fi, ~470 MB) and reload the page. If it keeps failing, tap "Clear cached models" below and reload.`);
     setStatus('');
   }
 }
@@ -272,6 +360,11 @@ $('file-tgt').addEventListener('change', (e) => onPick('tgt', e.target.files[0])
 async function initHistory() {
   try {
     history = await History.open();
+    // Best effort: ask the browser to keep the History store (and the
+    // model cache) when it is short on space. Never blocks the swap.
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
     await renderHistory();
   } catch (e) {
     console.error('History unavailable:', e);
@@ -293,7 +386,16 @@ async function renderHistory() {
   try {
     items = await history.list();
   } catch (e) {
-    console.error('Could not read History:', e);
+    // Reads can flake when the disk is nearly full (a transaction that
+    // worked a moment ago can fail while LevelDB compacts). Retry once
+    // before showing an empty gallery for data that is actually there.
+    console.error('Could not read History (retrying once):', e);
+    await new Promise((r) => setTimeout(r, 500));
+    try {
+      items = await history.list();
+    } catch (e2) {
+      console.error('Could not read History:', e2);
+    }
   }
   listEl.innerHTML = '';
   emptyEl.hidden = items.length > 0;
@@ -406,7 +508,12 @@ swapBtn.addEventListener('click', async () => {
         await renderHistory();
       } catch (e) {
         console.error('Could not save to History:', e);
-        showWarn('Swap worked, but this result could not be saved to History (storage full?).');
+        const name = (e && e.name) || 'Error';
+        const msg = (e && e.message) || String(e);
+        showWarn(`Swap worked, but this result could not be saved to History — ${name}: ${msg} (step: saving the result to on-device History). Freeing some storage and swapping again usually fixes it.`);
+        // Refresh the gallery anyway: the recovery may have pruned old
+        // entries, so the displayed list can be stale.
+        await renderHistory();
       }
     }
     setStatus(`Done in ${((performance.now() - t0) / 1000).toFixed(1)}s — all on your phone, nothing uploaded.`);

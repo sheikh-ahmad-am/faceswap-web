@@ -110,3 +110,7 @@ footer p { color: var(--muted); font-size: 12px; line-height: 1.6; }
   background: rgba(255, 93, 93, .1); border: 1px solid rgba(255, 93, 93, .4);
   border-radius: 12px; cursor: pointer;
 }
+
+/* [hidden] must win over display rules (e.g. .clear-btn above) — without
+   this, "Clear all history" shows even when History is empty. */
+[hidden] { display: none !important; }

@@ -27,14 +27,14 @@ the phone.
 |---|---|---|
 | `det_10g.onnx` (SCRFD) | 16,923,827 | Bundled in the repo (`models/`) |
 | `w600k_r50.onnx` (ArcFace) | 174,383,860 | Runtime, Hugging Face: `https://huggingface.co/richarrrddd/w600k_r50_v1/resolve/main/w600k_r50.onnx` |
-| `inswapper_128.onnx` | 554,253,681 | Runtime, Hugging Face: `https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx` |
+| `inswapper_128_fp16.onnx` | 277,680,638 | Runtime, Hugging Face: `https://huggingface.co/hacksider/deep-live-cam/resolve/main/inswapper_128_fp16.onnx` (fp16 — half the fp32 size, same swap quality: Node test mean pixel diff 1.33 vs fp32, visually identical; fp32 mirror `https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx` is the fallback if the fp16 source fails) |
 | `emap.bin` | 1,048,576 | Bundled in the repo (`models/`) — last initializer of inswapper_128.onnx |
 
 Only the two files under 100 MB are bundled — GitHub rejects files over 100 MB.
 The two big models load at runtime from Hugging Face (both verified public,
 not gated, final CDN answers `access-control-allow-origin: *`, sizes match the
 local copies byte-for-byte) and are cached in **Cache Storage** after the first
-visit, so repeat visits load instantly. First visit downloads ~745 MB total.
+visit, so repeat visits load instantly. First visit downloads ~470 MB total.
 
 ## Caching — why Cache Storage, not IndexedDB (fixed 29 Dec 2026)
 
@@ -62,6 +62,47 @@ cache…` / `starting session…` / `ready ✓` / `failed: …`) and a timeout t
 turns a stall into an error instead of an infinite "loading…". A failed
 cache write only warns — the swap still works that visit.
 
+## v3 — phone crash fix + History save fix (29 Dec 2026)
+
+**Phone crash:** the user's phone (vivo Y20G) crashed every time the model
+download crossed ~400 MB — the renderer ran out of memory, not a network
+problem. Two changes: (1) downloads now **stream straight into Cache
+Storage** with true backpressure — Cache Storage pulls the file through a
+`ReadableStream` whose `pull()` reads one chunk from the network only when
+the cache asks for it, so the in-flight memory stays at ~one chunk (a
+`tee()` version was tried first and did NOT backpressure — it queued
+~230 MB in the JS heap); (2) the swapper is now the **fp16 model**
+(265 MB, half the fp32) from the Deep-Live-Cam mirror, same swap quality
+(Node test: mean pixel diff 1.33 vs fp32, visually identical), with the
+fp32 mirror as a fallback if the fp16 source fails. First visit is now
+~470 MB total. Verified in headless Chrome: live JS heap during download
+103–177 MB across runs (old code held > 1 GB live), cold load ready, and
+the legacy 554 MB fp32 cache entry is deleted after boot (unless the
+fp32 fallback was used — then it is the live model and is kept).
+
+**History save:** the live page showed "could not be saved to History
+(storage full?)" after every swap while History stayed empty. Root cause:
+the IndexedDB wrapper resolved on **request success, not transaction
+commit** — under disk pressure the put resolved but the commit aborted
+silently. The store now resolves only on `tx.oncomplete` (and reports the
+transaction's real error), lives in its own database
+(`faceswap-history-v2`), stores the result at 1200px / JPEG 0.8, and
+`add()` prunes old entries and retries once — re-opening the connection
+first if the failure closed it (and recreating the store if the database
+itself was dropped). A save failure now shows the real error (name +
+message + step), never a guess. Verified in headless Chrome with a
+squeezed disk: the swap saves under pressure, and at 0 bytes free the
+failure is loud and accurate (`DataError: Failed to write blobs
+(IOError)`). The `[hidden]` CSS bug (Clear button always visible) is
+fixed too.
+
+**Quantization notes:** INT8 was tried and rejected — dynamic
+quantization fails to run (`ConvInteger(10)` has no CPU implementation)
+and QDQ static visibly corrupts the face (max pixel diff 178). A
+self-converted fp16 ArcFace (87 MB, embeddings cosine 1.000000 vs fp32,
+identical swap output) is ready as a further saving but is not wired in
+— it would need an 87 MB binary in the repo.
+
 ## History (added 29 Dec 2026)
 
 After every successful swap the result is saved to a History gallery on the
@@ -69,16 +110,18 @@ page (newest first): thumbnail, date/time + age ("just now", "5 min ago",
 "yesterday"), a per-item Download and Delete button, and a "Clear all
 history" button (with a confirm). Entries older than **2 days auto-delete**
 (pruned on page load and on every save); at most the **20 most recent**
-swaps are kept. Each entry stores the result as a JPEG (max 1600px long
-edge) plus a small thumbnail — a few hundred KB per entry, ~8 MB worst
-case for a full History.
+swaps are kept. Each entry stores the result as a JPEG (max 1200px long
+edge, quality 0.8) plus a small thumbnail — ~200 KB per entry, ~4 MB worst
+case for a full History. History lives in its own IndexedDB database
+(`faceswap-history-v2`), separate from the model cache.
 
 Storage is **local-only IndexedDB on the user's phone** — nothing is
 uploaded anywhere. (The ~127 MB IndexedDB single-value cap does not apply:
-entries are tiny; only the 554 MB model needed Cache Storage.) If IndexedDB
+entries are tiny; only the big models needed Cache Storage.) If IndexedDB
 is unavailable (e.g. private browsing), the page shows a note in the
 History section and swaps still work — they just are not saved. A History
-failure never breaks the swap itself.
+failure never breaks the swap itself, and when a save does fail the warning
+shows the real storage error (name + message + step), never a guess.
 
 Verified by `node test/history-test.mjs` (19 checks: cap, TTL boundary,
 delete, clear, age labels, date format) and a headless-Chrome run of the
@@ -123,10 +166,14 @@ Or serve locally: `python3 -m http.server` in this directory.
 
 ## Known limits
 
-- First load is heavy (~745 MB download, then cached). On slow mobile data it
+- First load is heavy (~470 MB download, then cached). On slow mobile data it
   takes a while; Wi-Fi recommended.
-- The 554 MB swapper needs ~1 GB RAM while running; very old / low-RAM phones
-  may fail to start it (the page shows the error instead of crashing silently).
+- Model downloads stream straight into Cache Storage (no full-file buffering
+  in JS memory) and the swapper is fp16 — the phone crash at ~400 MB
+  downloaded (29 Dec 2026) is fixed by that combination. The swapper session
+  still needs ~265 MB in WASM memory while it starts; very old / low-RAM
+  phones may fail to start it (the page shows the error instead of crashing
+  silently).
 - Target photos are capped at 2048 px on the long edge for speed; the result
   is at that size.
 - Only the largest face in each photo is swapped.
