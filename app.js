@@ -7,9 +7,9 @@ import { detectFaces, largestFace, getEmbedding, computeLatent, swapFace } from 
 
 const ORT_VERSION = '1.20.1';
 const MODELS = {
-  det: { el: 'm-det', url: 'models/det_10g.onnx', label: 'Face detector', size: 16923827 },
-  rec: { el: 'm-rec', url: 'https://huggingface.co/richarrrddd/w600k_r50_v1/resolve/main/w600k_r50.onnx', label: 'Face reader', size: 174383860 },
-  swap: { el: 'm-swap', url: 'https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx', label: 'Face swapper', size: 554253681 },
+  det: { el: 'm-det', url: 'models/det_10g.onnx', cacheKey: 'det_10g.onnx', label: 'Face detector', size: 16923827 },
+  rec: { el: 'm-rec', url: 'https://huggingface.co/richarrrddd/w600k_r50_v1/resolve/main/w600k_r50.onnx', cacheKey: 'w600k_r50.onnx', label: 'Face reader', size: 174383860 },
+  swap: { el: 'm-swap', url: 'https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main/inswapper_128.onnx', cacheKey: 'inswapper_128.onnx', label: 'Face swapper', size: 554253681 },
 };
 const EMAP_URL = 'models/emap.bin';
 const MAX_TARGET_EDGE = 2048; // cap target photo so paste-back stays fast on phones
@@ -44,43 +44,40 @@ function updateSwapButton() {
   swapBtn.disabled = !(sessions && srcImg && tgtImg);
 }
 
-// ---------- IndexedDB cache (models survive reloads) ----------
-const DB_NAME = 'faceswap-cache';
-const STORE = 'models';
-function openDB() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+// A step that never finishes must never hang silently: race it against a
+// clock and turn the stall into a visible error with the step name in it.
+function withTimeout(promise, ms, label) {
+  let t;
+  const to = new Promise((_, reject) => {
+    t = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s — the browser may be low on memory or storage`)), ms);
   });
-}
-async function idbGet(key) {
-  try {
-    const db = await openDB();
-    return await new Promise((resolve, reject) => {
-      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
-    });
-  } catch { return null; }
-}
-async function idbPut(key, value) {
-  const db = await openDB();
-  await new Promise((resolve, reject) => {
-    const req = db.transaction(STORE, 'readwrite').objectStore(STORE).put(value, key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
+  return Promise.race([promise.finally(() => clearTimeout(t)), to]);
 }
 
-// Fetch with progress; uses the IDB cache when present.
-async function fetchModel(url, cacheKey, onProgress) {
-  const cached = await idbGet(cacheKey);
-  if (cached) {
-    onProgress(cached.byteLength, cached.byteLength, true);
-    return cached;
+// ---------- Model cache (Cache Storage: built for large files) ----------
+// WHY NOT IndexedDB: Chrome caps ONE IndexedDB value at ~127 MB, and a
+// 554 MB structured-clone round-trip wedges the page (verified in headless
+// Chrome, 29 Dec 2026: the 554 MB put failed with "too large, max 133169152
+// bytes" on one profile and wedged the renderer on another — and the cache
+// never persisted, so every reload re-downloaded). Cache Storage stores whole
+// Responses on disk with no cloning: 554 MB put 20.9s, read 2.2s, exact
+// bytes, survives reloads (same headless-Chrome run).
+const CACHE_NAME = 'faceswap-models-v1';
+const LEGACY_IDB_DB = 'faceswap-cache'; // v1 stored the small detector here; cleared by "Clear cached models"
+
+// Fetch with progress; uses the Cache Storage cache when present.
+// Phases are reported through setPhase so the page always shows exactly
+// which model and which step it is on (never a bare "loading…").
+async function fetchModel(url, cacheKey, onProgress, setPhase) {
+  const cache = await caches.open(CACHE_NAME);
+  const hit = await cache.match(cacheKey);
+  if (hit) {
+    setPhase('cached ✓ — reading…');
+    const ab = await withTimeout(hit.arrayBuffer(), 120000, `reading cached ${cacheKey}`);
+    onProgress(ab.byteLength, ab.byteLength, true);
+    return ab;
   }
+  setPhase('downloading…');
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} while downloading ${url}`);
   const total = parseInt(resp.headers.get('content-length') || '0', 10) || null;
@@ -94,28 +91,70 @@ async function fetchModel(url, cacheKey, onProgress) {
     received += value.length;
     onProgress(received, total, false);
   }
-  const buf = new Uint8Array(received);
-  let off = 0;
-  for (const c of chunks) { buf.set(c, off); off += c.length; }
-  const ab = buf.buffer;
-  try { await idbPut(cacheKey, ab); } catch { /* storage full/blocked: continue uncached */ }
-  return ab;
+  // Blob references the chunks without copying them; Cache Storage streams
+  // the blob straight to disk (no structured clone, no second giant copy).
+  const blob = new Blob(chunks);
+  chunks.length = 0;
+  setPhase('saving to cache…');
+  try {
+    await withTimeout(cache.put(cacheKey, new Response(blob)), 300000, `saving ${cacheKey} to cache`);
+  } catch (e) {
+    // A failed cache write must NOT kill this visit — the bytes are already
+    // in hand. Warn visibly (it will just download again next visit).
+    showWarn(`Could not save ${cacheKey} to the on-device cache (${e.message}) — it will download again next visit, but the swap still works now.`);
+  }
+  return blob.arrayBuffer();
 }
 
 async function createSession(buf, label) {
-  const tries = [];
-  if (navigator.gpu) tries.push('webgpu');
-  tries.push('wasm');
-  let lastErr = null;
-  for (const provider of tries) {
+  const errors = [];
+  if (navigator.gpu) {
     try {
-      return await ort.InferenceSession.create(buf, { executionProviders: [provider] });
-    } catch (e) { lastErr = e; }
+      return await withTimeout(
+        ort.InferenceSession.create(buf, { executionProviders: ['webgpu'] }),
+        60000, `${label} (WebGPU)`);
+    } catch (e) { errors.push(`WebGPU: ${e && e.message ? e.message : e}`); }
   }
-  throw new Error(`${label} could not start (${lastErr && lastErr.message ? lastErr.message : lastErr})`);
+  try {
+    return await withTimeout(
+      ort.InferenceSession.create(buf, { executionProviders: ['wasm'] }),
+      300000, `${label} (WASM)`);
+  } catch (e) { errors.push(`WASM: ${e && e.message ? e.message : e}`); }
+  throw new Error(`${label} could not start — ${errors.join(' | ')}`);
 }
 
-// ---------- Boot: load models ----------
+// Load ONE model end-to-end (download/cache → session), then drop the raw
+// bytes so peak memory stays at ~one model, not all three at once (~745 MB
+// of buffers + their chunk copies wedged the old parallel boot). Throws an
+// error prefixed with the exact step that failed.
+async function loadOne(id) {
+  const M = MODELS[id];
+  let step = `${M.label} — downloading`;
+  const setPhase = (text) => {
+    step = `${M.label} — ${text}`;
+    setModel(id, null, text);
+    setStatus(step + '…');
+  };
+  try {
+    const buf = await fetchModel(M.url, M.cacheKey, (got, total, cached) => {
+      setModel(id, total ? (100 * got) / total : null, cached ? 'cached ✓' : `${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}`, cached ? 'cached' : '');
+    }, setPhase);
+    step = `${M.label} — starting session`;
+    setModel(id, 100, 'starting session…');
+    setStatus(step + '…');
+    const session = await createSession(buf, M.label);
+    // `buf` goes out of scope here: the session has its own copy of the
+    // weights, so the ~554 MB of raw bytes is freed before the next model.
+    setModel(id, 100, 'ready ✓', 'done');
+    setStatus(`${M.label} ready ✓`);
+    return session;
+  } catch (e) {
+    setModel(id, 100, 'failed: ' + (e.message || e), 'err');
+    throw new Error(`${step}: ${e.message || e}`);
+  }
+}
+
+// ---------- Boot: load models, one at a time ----------
 async function boot() {
   if (!ort) {
     $('models-hint').textContent = 'could not load onnxruntime-web from the CDN — check your connection and reload.';
@@ -123,35 +162,25 @@ async function boot() {
     return;
   }
   ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
+  // No cross-origin isolation on GitHub Pages, so WASM threads would fall
+  // back to single-thread anyway — pin it explicitly and skip the
+  // SharedArrayBuffer path entirely.
+  ort.env.wasm.numThreads = 1;
   setStatus('Loading AI models…');
   try {
-    const [detBuf, recBuf, swapBuf, emapBuf] = await Promise.all([
-      fetchModel(MODELS.det.url, 'det_10g.onnx', (got, total, cached) => {
-        setModel('det', total ? (100 * got) / total : null, cached ? 'cached ✓' : `${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}`, cached ? 'cached' : '');
-      }),
-      fetchModel(MODELS.rec.url, 'w600k_r50.onnx', (got, total, cached) => {
-        setModel('rec', total ? (100 * got) / total : null, cached ? 'cached ✓' : `${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}`, cached ? 'cached' : '');
-      }),
-      fetchModel(MODELS.swap.url, 'inswapper_128.onnx', (got, total, cached) => {
-        setModel('swap', total ? (100 * got) / total : null, cached ? 'cached ✓' : `${fmtMB(got)}${total ? ' / ' + fmtMB(total) : ''}`, cached ? 'cached' : '');
-      }),
-      fetch(EMAP_URL).then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} for ${EMAP_URL}`);
-        return r.arrayBuffer();
-      }),
-    ]);
+    // Tiny bundled file first: fails fast if the site itself is broken.
+    setStatus('Loading face map…');
+    const emapBuf = await (async () => {
+      const r = await fetch(EMAP_URL);
+      if (!r.ok) throw new Error(`HTTP ${r.status} for ${EMAP_URL}`);
+      return r.arrayBuffer();
+    })();
     emap = new Float32Array(emapBuf);
     if (emap.length !== 512 * 512) throw new Error('emap.bin has the wrong size');
 
-    setStatus('Starting face detector…');
-    const det = await createSession(detBuf, MODELS.det.label);
-    setModel('det', 100, 'ready ✓', 'done');
-    setStatus('Starting face reader…');
-    const rec = await createSession(recBuf, MODELS.rec.label);
-    setModel('rec', 100, 'ready ✓', 'done');
-    setStatus('Starting face swapper (this one is big, a few seconds)…');
-    const swap = await createSession(swapBuf, MODELS.swap.label);
-    setModel('swap', 100, 'ready ✓', 'done');
+    const det = await loadOne('det');
+    const rec = await loadOne('rec');
+    const swap = await loadOne('swap');
     sessions = { det, rec, swap };
     $('models-hint').textContent = 'ready ✓';
     setStatus('Models ready — pick two photos and press Swap.');
@@ -159,7 +188,7 @@ async function boot() {
   } catch (e) {
     console.error(e);
     $('models-hint').textContent = 'failed';
-    showError(`Could not load the AI models: ${e.message}. Check your connection (first visit needs Wi-Fi, ~745 MB) and reload.`);
+    showError(`Could not load the AI models. ${e.message}. Check your connection (first visit needs Wi-Fi, ~745 MB) and reload the page. If it keeps failing, tap "Clear cached models" below and reload.`);
     setStatus('');
   }
 }
@@ -168,22 +197,30 @@ async function boot() {
 async function fileToImage(file) {
   let bmp;
   try {
-    bmp = await createImageBitmap(file, { imageOrientation: 'fromImage' });
+    // NOTE: the enum value is 'from-image' (hyphenated). 'fromImage' is not
+    // a valid ImageOrientation and throws.
+    bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
   } catch {
     bmp = await createImageBitmap(file);
   }
+  // NB: bmp.width/height read 0 AFTER bmp.close() — capture them first.
+  // (v1 called close() before the return and silently produced 0×0 images,
+  // which is why the first live test showed "Photo 0×0" and "No face found".)
+  const w = bmp.width;
+  const h = bmp.height;
+  if (!w || !h) { bmp.close(); throw new Error('photo decoded to 0×0 — try a different file'); }
   const canvas = document.createElement('canvas');
-  canvas.width = bmp.width;
-  canvas.height = bmp.height;
+  canvas.width = w;
+  canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bmp, 0, 0);
-  const { data } = ctx.getImageData(0, 0, bmp.width, bmp.height);
-  const rgb = new Float32Array(bmp.width * bmp.height * 3);
+  const { data } = ctx.getImageData(0, 0, w, h);
+  const rgb = new Float32Array(w * h * 3);
   for (let i = 0, j = 0; i < data.length; i += 4, j += 3) {
     rgb[j] = data[i]; rgb[j + 1] = data[i + 1]; rgb[j + 2] = data[i + 2];
   }
   bmp.close();
-  return { w: bmp.width, h: bmp.height, channels: 3, data: rgb };
+  return { w, h, channels: 3, data: rgb };
 }
 
 function capImage(img, maxEdge) {
@@ -296,16 +333,16 @@ swapBtn.addEventListener('click', async () => {
 });
 
 $('clear-cache').addEventListener('click', async () => {
+  const errs = [];
+  try { await caches.delete(CACHE_NAME); } catch (e) { errs.push(e); }
   try {
     await new Promise((resolve, reject) => {
-      const req = indexedDB.deleteDatabase(DB_NAME);
+      const req = indexedDB.deleteDatabase(LEGACY_IDB_DB);
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
-    alert('Cached models cleared. Reload the page to download them again.');
-  } catch {
-    alert('Could not clear the cache.');
-  }
+  } catch (e) { errs.push(e); }
+  alert(errs.length ? 'Could not clear the cache.' : 'Cached models cleared. Reload the page to download them again.');
 });
 
 boot();

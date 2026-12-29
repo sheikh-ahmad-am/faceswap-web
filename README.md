@@ -11,7 +11,7 @@ the phone.
 |---|---|
 | `index.html` | Page + UI |
 | `style.css` | Dark mobile-friendly theme |
-| `app.js` | Browser UI, model loading (progress + IndexedDB cache), WebGPU→WASM fallback |
+| `app.js` | Browser UI, model loading (progress + Cache Storage cache), WebGPU→WASM fallback |
 | `faceswap.js` | The pipeline: detect → align → embed → swap → paste-back (shared with the Node test) |
 | `imgproc.js` | Pure-JS image math mirroring OpenCV (warpAffine, resize, erode, GaussianBlur, Umeyama similarity transform) |
 | `models/det_10g.onnx` | SCRFD detector, bundled in the repo (16,923,827 bytes) |
@@ -31,8 +31,34 @@ the phone.
 Only the two files under 100 MB are bundled — GitHub rejects files over 100 MB.
 The two big models load at runtime from Hugging Face (both verified public,
 not gated, final CDN answers `access-control-allow-origin: *`, sizes match the
-local copies byte-for-byte) and are cached in IndexedDB after the first visit,
-so repeat visits load instantly. First visit downloads ~745 MB total.
+local copies byte-for-byte) and are cached in **Cache Storage** after the first
+visit, so repeat visits load instantly. First visit downloads ~745 MB total.
+
+## Caching — why Cache Storage, not IndexedDB (fixed 29 Dec 2026)
+
+v1 cached models as single IndexedDB values. That can never work for the big
+models: Chrome caps ONE IndexedDB value at ~127 MB, and a 554 MB
+structured-clone round-trip wedges the page. Observed in a real browser test
+(29 Dec, ~30 min): downloads reached 100% but the Swap button never enabled,
+no error was shown, and a reload re-downloaded everything from scratch.
+Reproduced in headless Chrome the same day:
+
+- IDB put of the 554 MB buffer: **failed** with "too large, max 133169152
+  bytes" on a small-profile run; on a real-disk profile the put "succeeded"
+  but the page then wedged (read-back never completed).
+- Cache Storage put of the same 554 MB: **20.9s**, read-back **2.2s**, exact
+  bytes; the 174 MB reader: put 1.7s, read 0.9s. Both survive reloads.
+- ONNX session creation from the buffer was never the problem: WASM sessions
+  for all three models create in 1–3.5s (WebGPU fails fast in headless
+  Chrome, "no available backend", and falls back to WASM).
+
+The fix (v2, `app.js` only): models load **one at a time** (download →
+session → drop the raw bytes, so peak memory is ~one model, not all three);
+big models are stored via Cache Storage as whole Responses (no cloning);
+every step has a visible per-model status (`downloading…` / `saving to
+cache…` / `starting session…` / `ready ✓` / `failed: …`) and a timeout that
+turns a stall into an error instead of an infinite "loading…". A failed
+cache write only warns — the swap still works that visit.
 
 ## Verification (29 Dec 2026)
 
@@ -45,6 +71,25 @@ exact browser pipeline on the same two photos as the Python app:
   max 18.0, only 0.01% of pixels differ by >10 — i.e. the JS pipeline matches
   the Python InsightFace pipeline. Output read visually: clean swap, no
   smearing, no black bands. Output: `test/node-swap-test.jpg`.
+
+Re-run after the v2 caching fix (29 Dec 2026): Node test still passes
+(pipeline files untouched). The fixed page was also loaded in headless
+Chrome against local mirrors of the CDN/Hugging Face resources (the
+sandbox proxy blocks Chromium's CONNECT tunnels, so the live URLs could
+not be used from the headless run — the real browser reaches them fine):
+cold first visit ready in 109s (all three models "ready ✓"), a real swap
+of the two test photos completed in 26.5s and reads visually clean (face
+visibly swapped, no smearing, no black bands), and a reload was ready in
+13s with all three models cached (no re-download).
+
+That headless run also caught a SECOND bug, in `fileToImage` (also fixed
+in v2): `bmp.close()` was called BEFORE reading `bmp.width`/`bmp.height`
+for the return value — after `close()` both read 0, so every photo was
+silently decoded as 0×0 ("Photo 0×0", "No face found"). The width/height
+are now captured before `close()`, with a guard that throws a clear error
+if a photo ever decodes to 0×0. The `createImageBitmap` option was also
+corrected: the enum value is `'from-image'`, not `'fromImage'` (invalid —
+it threw and fell back to the no-options call).
 
 ## Deploy
 
