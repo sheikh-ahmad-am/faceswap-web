@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Face Swap — 100% in your browser</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <h1>Face Swap</h1>
+    <p class="sub">Same engine as the desktop apps (InsightFace) — but everything runs
+      <b>on your phone, in the browser</b>. Your photos never leave this device.</p>
+  </header>
+
+  <section class="card" id="models-card">
+    <h2>AI models <span class="hint" id="models-hint">loading…</span></h2>
+    <div class="model" id="m-det">
+      <div class="model-row"><span class="model-name">Face detector <small>(SCRFD, 17&nbsp;MB)</small></span><span class="model-status">…</span></div>
+      <div class="bar"><div class="fill"></div></div>
+    </div>
+    <div class="model" id="m-rec">
+      <div class="model-row"><span class="model-name">Face reader <small>(ArcFace, 174&nbsp;MB)</small></span><span class="model-status">…</span></div>
+      <div class="bar"><div class="fill"></div></div>
+    </div>
+    <div class="model" id="m-swap">
+      <div class="model-row"><span class="model-name">Face swapper <small>(inswapper, 554&nbsp;MB)</small></span><span class="model-status">…</span></div>
+      <div class="bar"><div class="fill"></div></div>
+    </div>
+    <p class="note">First visit downloads ~745&nbsp;MB (Wi-Fi recommended). Afterwards the models
+      are cached on your phone and load instantly. <button class="linklike" id="clear-cache">Clear cached models</button></p>
+  </section>
+
+  <section class="grid">
+    <div class="card pick" id="pick-src">
+      <h2>1 · Source face</h2>
+      <p class="hint">The face you want to use.</p>
+      <label class="upload">
+        <input type="file" id="file-src" accept="image/*">
+        <span class="upload-btn">Choose photo</span>
+      </label>
+      <img id="prev-src" class="preview" alt="" hidden>
+      <p class="face-info" id="info-src"></p>
+    </div>
+
+    <div class="card pick" id="pick-tgt">
+      <h2>2 · Target photo</h2>
+      <p class="hint">The photo the face goes onto.</p>
+      <label class="upload">
+        <input type="file" id="file-tgt" accept="image/*">
+        <span class="upload-btn">Choose photo</span>
+      </label>
+      <img id="prev-tgt" class="preview" alt="" hidden>
+      <p class="face-info" id="info-tgt"></p>
+    </div>
+  </section>
+
+  <button id="swap-btn" class="swap-btn" disabled>Swap faces</button>
+  <p id="status" class="status"></p>
+  <p id="error" class="error" hidden></p>
+  <p id="warn" class="warn" hidden></p>
+
+  <section class="card" id="result-card" hidden>
+    <h2>Result</h2>
+    <img id="result-img" class="result" alt="Swapped photo">
+    <a id="download-btn" class="download-btn" download="face-swap.png">Download photo</a>
+  </section>
+
+  <footer>
+    <p>Engine: InsightFace (SCRFD + ArcFace w600k_r50 + inswapper_128) running with
+      ONNX Runtime Web. Detector ships with the site; the two big models load from
+      Hugging&nbsp;Face and are cached locally. No server, no uploads.</p>
+  </footer>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
