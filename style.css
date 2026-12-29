@@ -89,3 +89,24 @@ h2 { font-size: 17px; margin: 0 0 10px; }
   background: linear-gradient(90deg, var(--accent2), var(--accent));
 }
 footer p { color: var(--muted); font-size: 12px; line-height: 1.6; }
+
+/* History */
+.history-list { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.history-item { background: var(--card2); border: 1px solid #2b2f3e; border-radius: 12px; overflow: hidden; }
+.history-thumb { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #000; }
+.history-meta { padding: 10px; }
+.history-when { font-size: 12.5px; color: var(--muted); margin-bottom: 8px; }
+.history-actions { display: flex; gap: 8px; }
+.history-btn {
+  flex: 1; text-align: center; text-decoration: none;
+  font-size: 13px; font-weight: 600; padding: 8px 6px;
+  background: #2a2e3d; color: var(--text);
+  border: 1px solid #3a3f52; border-radius: 8px; cursor: pointer;
+}
+.history-btn.danger { color: #ffb3b3; }
+.clear-btn {
+  display: block; width: 100%; margin-top: 12px; padding: 12px;
+  font-size: 14px; font-weight: 600; color: #ffb3b3;
+  background: rgba(255, 93, 93, .1); border: 1px solid rgba(255, 93, 93, .4);
+  border-radius: 12px; cursor: pointer;
+}

@@ -4,6 +4,7 @@
 // onnxruntime-web (WebGPU when available, WASM fallback).
 import { resizeBilinear } from './imgproc.js';
 import { detectFaces, largestFace, getEmbedding, computeLatent, swapFace } from './faceswap.js';
+import { History, canvasToHistoryBlobs, ageLabel, formatDateTime } from './history.js';
 
 const ORT_VERSION = '1.20.1';
 const MODELS = {
@@ -26,6 +27,8 @@ let emap = null; // Float32Array 512*512
 let srcImg = null; // { w, h, channels, data }
 let tgtImg = null;
 let resultUrl = null;
+let history = null; // History instance (local-only, IndexedDB)
+let historyUrls = []; // object URLs created for the gallery — revoked on re-render
 
 // ---------- UI helpers ----------
 function setStatus(text) { statusEl.textContent = text || ''; }
@@ -263,6 +266,82 @@ async function onPick(which, file) {
 $('file-src').addEventListener('change', (e) => onPick('src', e.target.files[0]));
 $('file-tgt').addEventListener('change', (e) => onPick('tgt', e.target.files[0]));
 
+// ---------- History (local-only, IndexedDB) ----------
+// Runs independently of model loading — a swap is saved here even if the
+// models were already ready. A history failure never breaks the swap.
+async function initHistory() {
+  try {
+    history = await History.open();
+    await renderHistory();
+  } catch (e) {
+    console.error('History unavailable:', e);
+    $('history-empty').hidden = true;
+    const el = $('history-error');
+    el.hidden = false;
+    el.textContent = 'History is unavailable in this browser mode (private browsing?) — swaps still work, they just will not be saved.';
+  }
+}
+
+async function renderHistory() {
+  if (!history) return;
+  const listEl = $('history-list');
+  const emptyEl = $('history-empty');
+  const clearBtn = $('history-clear');
+  for (const u of historyUrls) URL.revokeObjectURL(u);
+  historyUrls = [];
+  let items = [];
+  try {
+    items = await history.list();
+  } catch (e) {
+    console.error('Could not read History:', e);
+  }
+  listEl.innerHTML = '';
+  emptyEl.hidden = items.length > 0;
+  clearBtn.hidden = items.length === 0;
+  for (const it of items) {
+    const thumbUrl = URL.createObjectURL(it.thumb);
+    const fullUrl = URL.createObjectURL(it.blob);
+    historyUrls.push(thumbUrl, fullUrl);
+    const card = document.createElement('div');
+    card.className = 'history-item';
+    const img = document.createElement('img');
+    img.src = thumbUrl;
+    img.alt = 'Past swap';
+    img.className = 'history-thumb';
+    img.loading = 'lazy';
+    const meta = document.createElement('div');
+    meta.className = 'history-meta';
+    const when = document.createElement('div');
+    when.className = 'history-when';
+    when.textContent = `${formatDateTime(it.createdAt)} · ${ageLabel(it.createdAt)}`;
+    const actions = document.createElement('div');
+    actions.className = 'history-actions';
+    const dl = document.createElement('a');
+    dl.href = fullUrl;
+    dl.download = `face-swap-${new Date(it.createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')}.jpg`;
+    dl.className = 'history-btn';
+    dl.textContent = 'Download';
+    const del = document.createElement('button');
+    del.className = 'history-btn danger';
+    del.textContent = 'Delete';
+    del.addEventListener('click', async () => {
+      await history.remove(it.id);
+      await renderHistory();
+    });
+    actions.append(dl, del);
+    meta.append(when, actions);
+    card.append(img, meta);
+    listEl.append(card);
+  }
+}
+
+$('history-clear').addEventListener('click', async () => {
+  if (!history) return;
+  if (!confirm('Delete all saved swaps from History? This cannot be undone.')) return;
+  await history.clear();
+  await renderHistory();
+});
+
 // ---------- Swap ----------
 function imageToCanvas(img) {
   const canvas = document.createElement('canvas');
@@ -321,6 +400,15 @@ swapBtn.addEventListener('click', async () => {
     $('download-btn').href = resultUrl;
     $('result-card').hidden = false;
     $('result-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (history) {
+      try {
+        await history.add(await canvasToHistoryBlobs(canvas));
+        await renderHistory();
+      } catch (e) {
+        console.error('Could not save to History:', e);
+        showWarn('Swap worked, but this result could not be saved to History (storage full?).');
+      }
+    }
     setStatus(`Done in ${((performance.now() - t0) / 1000).toFixed(1)}s — all on your phone, nothing uploaded.`);
   } catch (e) {
     console.error(e);
@@ -346,3 +434,4 @@ $('clear-cache').addEventListener('click', async () => {
 });
 
 boot();
+initHistory();

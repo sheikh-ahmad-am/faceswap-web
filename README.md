@@ -12,11 +12,13 @@ the phone.
 | `index.html` | Page + UI |
 | `style.css` | Dark mobile-friendly theme |
 | `app.js` | Browser UI, model loading (progress + Cache Storage cache), WebGPU→WASM fallback |
+| `history.js` | Local-only History (IndexedDB): save / list / delete / clear, 2-day auto-delete, 20 cap |
 | `faceswap.js` | The pipeline: detect → align → embed → swap → paste-back (shared with the Node test) |
 | `imgproc.js` | Pure-JS image math mirroring OpenCV (warpAffine, resize, erode, GaussianBlur, Umeyama similarity transform) |
 | `models/det_10g.onnx` | SCRFD detector, bundled in the repo (16,923,827 bytes) |
 | `models/emap.bin` | inswapper latent-mapping matrix (512×512 float32, 1,048,576 bytes), extracted from inswapper_128.onnx |
 | `test/node-test.mjs` | Node test — runs the exact browser pipeline with onnxruntime-node + sharp |
+| `test/history-test.mjs` | Node test — History rules (cap, TTL, delete, clear, age labels) with an in-memory store |
 | `test/node-swap-test.jpg` | Node test output (verified vs the Python app) |
 
 ## Models — sizes and sources
@@ -59,6 +61,29 @@ every step has a visible per-model status (`downloading…` / `saving to
 cache…` / `starting session…` / `ready ✓` / `failed: …`) and a timeout that
 turns a stall into an error instead of an infinite "loading…". A failed
 cache write only warns — the swap still works that visit.
+
+## History (added 29 Dec 2026)
+
+After every successful swap the result is saved to a History gallery on the
+page (newest first): thumbnail, date/time + age ("just now", "5 min ago",
+"yesterday"), a per-item Download and Delete button, and a "Clear all
+history" button (with a confirm). Entries older than **2 days auto-delete**
+(pruned on page load and on every save); at most the **20 most recent**
+swaps are kept. Each entry stores the result as a JPEG (max 1600px long
+edge) plus a small thumbnail — a few hundred KB per entry, ~8 MB worst
+case for a full History.
+
+Storage is **local-only IndexedDB on the user's phone** — nothing is
+uploaded anywhere. (The ~127 MB IndexedDB single-value cap does not apply:
+entries are tiny; only the 554 MB model needed Cache Storage.) If IndexedDB
+is unavailable (e.g. private browsing), the page shows a note in the
+History section and swaps still work — they just are not saved. A History
+failure never breaks the swap itself.
+
+Verified by `node test/history-test.mjs` (19 checks: cap, TTL boundary,
+delete, clear, age labels, date format) and a headless-Chrome run of the
+live page (swap lands in History, reload keeps it, per-item delete removes
+it, Clear all empties it).
 
 ## Verification (29 Dec 2026)
 
